@@ -34,11 +34,21 @@ import type {
   BankBranchesResponseForVersion,
   BankBranchResolverResponseForVersion,
 } from './validators.js';
+import {
+  CodeSet,
+  type CodeSetOptions,
+  type PostalCodeSetOptions,
+} from './codeset.js';
 import { buildAugmentedFetch } from './fetch_shim.js';
 import { getValidators } from './validators.js';
 export type { APIVersion, BankSearchAPIVersion } from './validators.js';
 
 const DEFAULT_APIBASE_V1 = 'https://api.kenall.jp/v1';
+
+/** How many times a code set is asked for while the server is building it. */
+const CODE_SET_ATTEMPTS = 3;
+/** The longest wait between them, in seconds, whatever `Retry-After` says. */
+const CODE_SET_MAX_RETRY_AFTER = 30;
 
 function normalizePostalCode(postalCode: string): string {
   const match = postalCode.match(/^(\d{3})-(\d{4})$/);
@@ -663,4 +673,118 @@ export class KENALLV1 {
     const resp = await this.request('./school/', params);
     return this.validate(schoolSearcherResponseSchema, resp);
   }
+
+  /**
+   * Fetches the postal codes of a version as a {@link CodeSet}
+   * (endpoint: `/postalcode/set/`), to check postal codes offline.
+   *
+   * This API is not versioned.
+   *
+   * @param options Which codes, of which version.
+   * @returns A {@link CodeSet} of 7-digit postal codes.
+   */
+  async getPostalCodeSet(options: PostalCodeSetOptions = {}): Promise<CodeSet> {
+    const params: { [k: string]: string } = {};
+    if (options.kind !== undefined) {
+      params.kind = options.kind;
+    }
+    return this.requestCodeSet('./postalcode/set/', params, options);
+  }
+
+  /**
+   * Fetches the cities' JIS X 0402 codes of a version as a {@link CodeSet}
+   * (endpoint: `/cities/set/`).
+   *
+   * This API is not versioned.
+   *
+   * @param options Which version.
+   * @returns A {@link CodeSet} of 5-digit codes, without their check digits.
+   */
+  async getCitySet(options: CodeSetOptions = {}): Promise<CodeSet> {
+    return this.requestCodeSet('./cities/set/', {}, options);
+  }
+
+  /**
+   * Fetches the corporate numbers of a version as a {@link CodeSet}
+   * (endpoint: `/houjinbangou/set/`). The numbers of closed corporations are
+   * not in it.
+   *
+   * This API is not versioned.
+   *
+   * @param options Which version.
+   * @returns A {@link CodeSet} of 12-digit numbers: the corporate numbers
+   *          without their check digits, the leading one.
+   */
+  async getNTACorporateNumberSet(
+    options: CodeSetOptions = {}
+  ): Promise<CodeSet> {
+    return this.requestCodeSet('./houjinbangou/set/', {}, options);
+  }
+
+  /**
+   * Fetches the qualified invoice issuer numbers of a version as a
+   * {@link CodeSet} (endpoint: `/invoice/set/`). Every number ever registered
+   * is in it, those revoked or expired too.
+   *
+   * This API is not versioned.
+   *
+   * @param options Which version.
+   * @returns A {@link CodeSet} of 12-digit numbers: the issuer numbers
+   *          without the T and their check digits.
+   */
+  async getNTAQualifiedInvoiceIssuerNumberSet(
+    options: CodeSetOptions = {}
+  ): Promise<CodeSet> {
+    return this.requestCodeSet('./invoice/set/', {}, options);
+  }
+
+  /**
+   * A code set, revalidating `previous`, and asked for again while the server
+   * says it is building it (503).
+   */
+  private async requestCodeSet(
+    endpoint: string,
+    params: { [k: string]: string },
+    { version, previous }: CodeSetOptions
+  ): Promise<CodeSet> {
+    if (version !== undefined) {
+      params.version = version;
+    }
+    const etag = previous?.etag;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const r = await this.fetch(endpoint, {
+          method: 'GET',
+          params: params,
+          headers: { ...(etag !== undefined ? { 'If-None-Match': etag } : {}) },
+        });
+        return new CodeSet(
+          new Uint8Array(await r.arrayBuffer()),
+          r.headers.get('ETag') ?? undefined
+        );
+      } catch (e) {
+        const response = (e as { response?: Response }).response;
+        if (response?.status === 304 && previous !== undefined) {
+          return previous;
+        }
+        if (response?.status === 503 && attempt < CODE_SET_ATTEMPTS) {
+          await sleep(retryAfter(response) * 1000);
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+}
+
+/** How long `response` asks to wait, in seconds: 5 unless it says. */
+function retryAfter(response: Response): number {
+  const seconds = Number(response.headers.get('Retry-After') ?? Number.NaN);
+  return Number.isInteger(seconds) && seconds >= 0
+    ? Math.min(seconds, CODE_SET_MAX_RETRY_AFTER)
+    : 5;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

@@ -1,5 +1,11 @@
 export { KENALLV1 as KENALL } from './core.js';
 export {
+  CodeSet,
+  CodeSetOptions,
+  PostalCodeSetKind,
+  PostalCodeSetOptions,
+} from './codeset.js';
+export {
   Address,
   AddressResolverResponse,
   AddressSearcherOptions,
